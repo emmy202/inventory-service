@@ -1,0 +1,11 @@
+# Exclude everything by default
+*
+
+# Allow application build files
+!pom.xml
+!src/
+!src/**
+
+# Allow Docker build configuration
+!Dockerfile
+!.dockerignore

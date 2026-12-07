@@ -1,7 +1,9 @@
-
 name: Inventory Service Docker Build
 
 on:
+  push:
+    branches:
+      - security/container-hardening
   workflow_run:
     workflows:
       - Inventory Service CI
@@ -13,34 +15,371 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: inventory-docker-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
 jobs:
-  docker-build:
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
-    runs-on: ubuntu-latest
+  build-and-scan:
+    if: >-
+      (github.event_name == 'push' &&
+       github.ref == 'refs/heads/security/container-hardening') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - amd64
+          - arm64
+
+    env:
+      LOCAL_IMAGE: inventory-service:validated-${{ matrix.arch }}
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
+      - name: Checkout verified source revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build local Docker image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.LOCAL_IMAGE }}
+
+      - name: Verify image architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_ARCH=$(docker image inspect \
+            --format '{{.Architecture}}' "$LOCAL_IMAGE")
+
+          test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+
+          mkdir -p security-reports image-export
+
+          docker image inspect \
+            --format '{{.Id}}' "$LOCAL_IMAGE" \
+            > image-export/image-id.txt
+
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          version: 'v0.74.0'
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          exit-code: '1'
+          format: json
+          output: security-reports/vulnerabilities.json
+          timeout: 15m
+          cache: 'false'
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          version: 'v0.74.0'
+          skip-setup-trivy: 'true'
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: cyclonedx
+          output: security-reports/sbom.cdx.json
+          exit-code: '0'
+          timeout: 15m
+          cache: 'false'
+
+      - name: Verify security evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+
+          with open("security-reports/vulnerabilities.json") as f:
+              report = json.load(f)
+
+          with open("image-export/image-id.txt") as f:
+              expected_id = f.read().strip()
+
+          scanned_id = report.get("Metadata", {}).get("ImageID")
+
+          if report.get("ArtifactType") != "container_image":
+              raise SystemExit("ERROR: Unexpected artifact type")
+
+          if not expected_id or scanned_id != expected_id:
+              raise SystemExit(
+                  f"ERROR: Image identity mismatch: "
+                  f"expected={expected_id}, scanned={scanned_id}"
+              )
+
+          print(f"PASS: Scanned image identity verified: {scanned_id}")
+
+          results = report.get("Results", [])
+          if not results:
+              raise SystemExit("ERROR: Empty vulnerability results")
+
+          if not any(
+              result.get("Class") == "os-pkgs"
+              for result in results
+          ):
+              raise SystemExit("ERROR: Missing OS package scan results")
+
+          if not any(
+              result.get("Class") == "lang-pkgs"
+              and result.get("Type") == "jar"
+              for result in results
+          ):
+              raise SystemExit("ERROR: Missing Java package scan results")
+
+          findings = [
+              vulnerability
+              for result in results
+              for vulnerability in result.get("Vulnerabilities") or []
+              if vulnerability.get("Severity") in ("HIGH", "CRITICAL")
+          ]
+
+          if findings:
+              raise SystemExit("ERROR: Blocking vulnerabilities detected")
+
+          with open("security-reports/sbom.cdx.json") as f:
+              sbom = json.load(f)
+
+          if sbom.get("bomFormat") != "CycloneDX":
+              raise SystemExit("ERROR: Invalid SBOM format")
+
+          if not sbom.get("components"):
+              raise SystemExit("ERROR: SBOM contains no components")
+
+          print("PASS: Security evidence validated")
+          PY
+
+          test "$(docker image inspect \
+            --format '{{.Id}}' "$LOCAL_IMAGE")" \
+            = "$(cat image-export/image-id.txt)"
+
+      - name: Export validated Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker save "$LOCAL_IMAGE" \
+            | gzip -1 > image-export/image.tar.gz
+
+          cd image-export
+
+          sha256sum image.tar.gz image-id.txt > SHA256SUMS
+
+      - name: Upload security reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-reports-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: security-reports/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload validated image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validated-image-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: image-export/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    needs: build-and-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      IMAGE_REPOSITORY: emmyhitimana2026/inventory-service
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+
+    steps:
+      - name: Download validated images
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: validated-image-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: validated-images
+
+      - name: Verify and load validated images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for ARCH in amd64 arm64; do
+            DIRECTORY="validated-images/validated-image-${ARCH}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+            (
+              cd "$DIRECTORY"
+
+              sha256sum --check SHA256SUMS
+
+              gzip -dc image.tar.gz | docker load
+
+              LOCAL_IMAGE="inventory-service:validated-${ARCH}"
+
+              ACTUAL_ID=$(docker image inspect \
+                --format '{{.Id}}' "$LOCAL_IMAGE")
+
+              EXPECTED_ID=$(cat image-id.txt)
+
+              test "$ACTUAL_ID" = "$EXPECTED_ID"
+
+              test "$(docker image inspect \
+                --format '{{.Architecture}}' "$LOCAL_IMAGE")" \
+                = "$ARCH"
+
+              echo "PASS: Validated ${ARCH} image loaded"
+            )
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+      - name: Publish validated images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for ARCH in amd64 arm64; do
+            LOCAL_IMAGE="inventory-service:validated-${ARCH}"
+
+            REMOTE_IMAGE="${IMAGE_REPOSITORY}:sha-${SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARCH}"
+
+            docker tag "$LOCAL_IMAGE" "$REMOTE_IMAGE"
+
+            docker push "$REMOTE_IMAGE"
+
+            DIGEST_REF=$(docker image inspect \
+              --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              "$REMOTE_IMAGE" \
+              | grep -F "${IMAGE_REPOSITORY}@" \
+              | head -n 1)
+
+            test -n "$DIGEST_REF"
+
+            printf '%s\n' "$DIGEST_REF" > "${ARCH}-digest.txt"
+          done
+
+      - name: Create multi-architecture manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FINAL_IMAGE="${IMAGE_REPOSITORY}:sha-${SOURCE_SHA}"
+
+          docker buildx imagetools create \
+            --tag "$FINAL_IMAGE" \
+            "$(cat amd64-digest.txt)" \
+            "$(cat arm64-digest.txt)"
+
+          docker buildx imagetools inspect "$FINAL_IMAGE"
+
+          docker buildx imagetools inspect --raw "$FINAL_IMAGE" \
+            > manifest.json
+
+          python3 - <<'PY'
+          import json
+
+          with open("manifest.json") as f:
+              manifest = json.load(f)
+
+          import re
+          from pathlib import Path
+
+          expected = {}
+
+          for arch in ("amd64", "arm64"):
+              reference = Path(f"{arch}-digest.txt").read_text().strip()
+              digest = reference.rsplit("@", 1)[-1]
+
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                  raise SystemExit(f"ERROR: Invalid digest for {arch}")
+
+              expected[("linux", arch)] = digest
+
+          entries = manifest.get("manifests", [])
+
+          if len(entries) != 2:
+              raise SystemExit("ERROR: Expected exactly two manifests")
+
+          actual = {}
+
+          for item in entries:
+              platform = item.get("platform", {})
+              key = (
+                  platform.get("os"),
+                  platform.get("architecture")
+              )
+
+              if key in actual:
+                  raise SystemExit(f"ERROR: Duplicate platform: {key}")
+
+              actual[key] = item.get("digest")
+
+          if actual != expected:
+              raise SystemExit(
+                  f"ERROR: Manifest digest mismatch: "
+                  f"expected={expected}, actual={actual}"
+              )
+
+          for platform, digest in actual.items():
+              print(f"PASS: {platform} -> {digest}")
+
+          print("PASS: Exact multi-architecture manifest verified")
+          PY
+
+      - name: Upload publication evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            emmyhitimana2026/inventory-service:sha-${{ github.event.workflow_run.head_sha }}
+          name: publication-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            amd64-digest.txt
+            arm64-digest.txt
+            manifest.json
+          retention-days: 14
+          if-no-files-found: error
